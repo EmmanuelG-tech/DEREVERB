@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Analyse de la réverbération</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --series: #257de0; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --series: #338ced;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink);
+       font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1000px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 1.6rem; margin: 0 0 4px; }
+h2 { font-size: 1rem; margin: 0; }
+p { margin: 0; }
+.note { color: var(--ink-2); font-size: .9rem; }
+.zones { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin: 20px 0 12px; }
+.zone { position: relative; display: flex; flex-direction: column; justify-content: center; gap: 4px;
+        min-height: 140px; padding: 16px; text-align: center; cursor: pointer;
+        background: var(--surface); border: 2px dashed var(--axis); border-radius: 8px; }
+.zone > span { pointer-events: none; overflow-wrap: anywhere; }
+.zone input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.zone:hover, .zone.survol, .zone:focus-within { border-color: var(--series); }
+.zone:focus-within { outline: 2px solid var(--series); outline-offset: 2px; }
+.zone.rempli { border-style: solid; }
+#message { min-height: 1.5em; margin-bottom: 12px; }
+#message.erreur { padding: 8px 12px; background: var(--surface); border-left: 4px solid var(--critical); }
+figure { position: relative; margin: 0 0 16px; padding: 14px 16px; background: var(--surface); border-radius: 8px; }
+canvas { display: block; width: 100%; height: 220px; margin-top: 8px; touch-action: pan-y; }
+.bulle { position: absolute; top: 12px; right: 16px; font-size: .9rem; font-variant-numeric: tabular-nums; }
+.defile { overflow-x: auto; }
+table { border-collapse: collapse; margin-top: 8px; font-size: .9rem; font-variant-numeric: tabular-nums; }
+th, td { padding: 4px 16px 4px 0; text-align: right; border-bottom: 1px solid var(--grid); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Analyse de la réverbération</h1>
+  <p class="note">Compare un bruit blanc à son enregistrement dans une pièce. Tes fichiers restent dans ton navigateur, rien n'est envoyé.</p>
+
+  <div class="zones">
+    <label class="zone" id="ref">
+      <input type="file" accept="audio/*,.wav" multiple>
+      <span><strong>Référence</strong> (bruit blanc joué)</span>
+      <span class="note etat">Dépose un fichier audio ici ou clique pour le choisir</span>
+    </label>
+    <label class="zone" id="son">
+      <input type="file" accept="audio/*,.wav" multiple>
+      <span><strong>Enregistrement</strong> (micro)</span>
+      <span class="note etat">Dépose un fichier audio ici ou clique pour le choisir</span>
+    </label>
+  </div>
+  <p id="message" role="status">Dépose tes deux fichiers pour lancer l'analyse.</p>
+
+  <section id="resultats" hidden>
+    <figure><h2>Bruit * pièce (Y)</h2><p class="note">Niveau en dB selon la fréquence, lissé au 1/12 d'octave</p>
+      <div class="bulle"></div><canvas id="gY" role="img" aria-label="Spectre de l'enregistrement, valeurs dans le tableau"></canvas></figure>
+    <figure><h2>Pièce (H)</h2><p class="note">Niveau en dB selon la fréquence, lissé au 1/12 d'octave</p>
+      <div class="bulle"></div><canvas id="gH" role="img" aria-label="Réponse en fréquence de la pièce, valeurs dans le tableau"></canvas></figure>
+    <figure><h2>Réponse impulsionnelle h(t)</h2><p class="note">Amplitude selon le temps, pic principal à t = 0</p>
+      <div class="bulle"></div><canvas id="gh" role="img" aria-label="Réponse impulsionnelle de la pièce"></canvas></figure>
+    <details><summary>Valeurs par octave</summary><div class="defile"><table>
+      <thead><tr><th>Fréquence (Hz)</th><th>Y (dB)</th><th>H (dB)</th></tr></thead><tbody id="valeurs"></tbody>
+    </table></div></details>
+  </section>
+</main>
+
+<script>
+"use strict";
+const FS = 44100;          // tous les fichiers sont convertis à cette fréquence
+const SEUIL_PIC = 15;      // pic de h / valeur efficace de h : en dessous, résultat douteux
+const TAILLE_MAX = 2 ** 23; // environ 3 minutes au total
+const $ = s => document.querySelector(s);
+
+/* ---------- Calcul ---------- */
+
+// FFT complexe sur place, longueur puissance de 2
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let b = n >> 1;
+    for (; j & b; b >>= 1) j ^= b;
+    j ^= b;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  const c = new Float64Array(n / 2), s = new Float64Array(n / 2);
+  for (let i = 0; i < n / 2; i++) { c[i] = Math.cos(2 * Math.PI * i / n); s[i] = -Math.sin(2 * Math.PI * i / n); }
+  for (let m = 1; m < n; m *= 2) {
+    const pas = n / (2 * m);
+    for (let i = 0; i < n; i += 2 * m) {
+      for (let k = 0, w = 0; k < m; k++, w += pas) {
+        const a = i + k, b = a + m;
+        const r = re[b] * c[w] - im[b] * s[w], q = re[b] * s[w] + im[b] * c[w];
+        re[b] = re[a] - r; im[b] = im[a] - q; re[a] += r; im[a] += q;
+      }
+    }
+  }
+}
+
+// H = Y/X régularisé. Renvoie |Y|², |H|², h (circulaire), la position du pic et la qualité.
+function analyser(ref, son) {
+  let n = 2;
+  while (n < ref.length + son.length - 1) n *= 2;
+  if (n > TAILLE_MAX) throw new Error("fichiers trop longs (3 minutes au total maximum)");
+  // Les deux signaux sont réels : une seule FFT de ref + i*son suffit
+  const re = new Float64Array(n), im = new Float64Array(n);
+  re.set(ref); im.set(son);
+  fft(re, im);
+  const m = n / 2, Xr = new Float64Array(m + 1), Xi = new Float64Array(m + 1);
+  const Yr = new Float64Array(m + 1), Yi = new Float64Array(m + 1);
+  let moyenne = 0;
+  for (let k = 0; k <= m; k++) {
+    const j = (n - k) % n;
+    Xr[k] = (re[k] + re[j]) / 2; Xi[k] = (im[k] - im[j]) / 2;
+    Yr[k] = (im[k] + im[j]) / 2; Yi[k] = (re[j] - re[k]) / 2;
+    moyenne += (Xr[k] ** 2 + Xi[k] ** 2) / (m + 1);
+  }
+  const PY = new Float64Array(m + 1), PH = new Float64Array(m + 1);
+  for (let k = 0; k <= m; k++) {
+    const d = Xr[k] ** 2 + Xi[k] ** 2 + 1e-2 * moyenne;
+    const hr = (Yr[k] * Xr[k] + Yi[k] * Xi[k]) / d, hi = (Yi[k] * Xr[k] - Yr[k] * Xi[k]) / d;
+    PY[k] = Yr[k] ** 2 + Yi[k] ** 2; PH[k] = hr * hr + hi * hi;
+    // FFT inverse = FFT du conjugué / n (h est réel)
+    const j = (n - k) % n;
+    re[k] = hr; im[k] = -hi; re[j] = hr; im[j] = k === j ? -hi : hi;
+  }
+  fft(re, im);
+  let pic = 0, energie = 0;
+  for (let i = 0; i < n; i++) {
+    re[i] /= n; energie += re[i] ** 2;
+    if (Math.abs(re[i]) > Math.abs(re[pic])) pic = i;
+  }
+  return { n, PY, PH, h: re, pic, qualite: Math.abs(re[pic]) / Math.sqrt(energie / n) };
+}
+
+// Niveau moyen (dB) dans une bande centrée sur f
+function niveau(P, n, f, largeurOctave) {
+  const q = 2 ** (largeurOctave / 2);
+  const a = Math.max(1, Math.round(f / q * n / FS));
+  const b = Math.min(P.length - 1, Math.max(a, Math.round(f * q * n / FS)));
+  let s = 0;
+  for (let k = a; k <= b; k++) s += P[k];
+  return 10 * Math.log10(s / (b - a + 1) + 1e-24);
+}
+
+/* ---------- Graphiques ---------- */
+
+const css = nom => getComputedStyle(document.documentElement).getPropertyValue(nom).trim();
+const nombre = (v, d) => v.toLocaleString("fr-FR", { maximumFractionDigits: d });
+
+function graduations(min, max) {
+  const brut = (max - min) / 4, p = 10 ** Math.floor(Math.log10(brut));
+  const pas = [1, 2, 5, 10].map(x => x * p).find(x => x >= brut);
+  const g = [];
+  for (let i = Math.ceil(min / pas); i * pas <= max; i++) g.push(i * pas);
+  return g;
+}
+
+// points(largeur) renvoie [{x, bas, haut}], une entrée par pixel
+function graphique(canvas, o) {
+  const bulle = canvas.parentElement.querySelector(".bulle");
+  const G = 58, D = 10, H = 8, B = 38;
+  let pts = [];
+  function dessiner(survol) {
+    const W = canvas.clientWidth, HT = canvas.clientHeight, r = devicePixelRatio || 1;
+    if (!W) return;
+    const larg = Math.max(2, Math.floor(W - G - D));
+    if (survol === undefined || pts.length !== larg) pts = o.points(larg);
+    canvas.width = W * r; canvas.height = HT * r;
+    const c = canvas.getContext("2d");
+    c.scale(r, r);
+    let min = Infinity, max = -Infinity;
+    for (const p of pts) { min = Math.min(min, p.bas); max = Math.max(max, p.haut); }
+    const marge = (max - min) * 0.05 || 1; min -= marge; max += marge;
+    const py = v => H + (max - v) / (max - min) * (HT - H - B);
+    c.font = '12px system-ui, "Segoe UI", sans-serif';
+    c.lineWidth = 1; c.fillStyle = css("--ink-2"); c.strokeStyle = css("--grid");
+    c.textAlign = "right"; c.textBaseline = "middle";
+    for (const v of graduations(min, max)) {
+      c.beginPath(); c.moveTo(G, py(v)); c.lineTo(W - D, py(v)); c.stroke();
+      c.fillText(nombre(v, 6), G - 8, py(v));
+    }
+    c.strokeStyle = css("--axis");
+    c.beginPath(); c.moveTo(G, HT - B); c.lineTo(W - D, HT - B); c.stroke();
+    c.textAlign = "center"; c.textBaseline = "top";
+    for (const [frac, texte] of o.axeX) c.fillText(texte, G + frac * (larg - 1), HT - B + 5);
+    c.fillText(o.titreX, G + larg / 2, HT - 15);
+
+    c.strokeStyle = css("--series"); c.lineWidth = o.enveloppe ? 1 : 2; c.lineJoin = "round";
+    c.beginPath();
+    pts.forEach((p, i) => {
+      if (i === 0) c.moveTo(G, py(p.haut)); else c.lineTo(G + i, py(p.haut));
+      if (o.enveloppe) c.lineTo(G + i, py(p.bas));
+    });
+    c.stroke();
+
+    if (survol != null) {
+      c.strokeStyle = css("--ink-2"); c.lineWidth = 1;
+      c.beginPath(); c.moveTo(G + survol, H); c.lineTo(G + survol, HT - B); c.stroke();
+      bulle.textContent = o.lire(pts[survol]);
+    } else bulle.textContent = "";
+  }
+  canvas.onpointermove = e => {
+    const i = Math.round(e.clientX - canvas.getBoundingClientRect().left - G);
+    dessiner(i >= 0 && i < pts.length ? i : null);
+  };
+  canvas.onpointerleave = () => dessiner(null);
+  dessiner();
+  return dessiner;
+}
+
+let redessiner = [];
+
+function tracer(r) {
+  $("#resultats").hidden = false;
+  const FMIN = 20, FMAX = 20000, octaves = Math.log2(FMAX / FMIN);
+  const spectre = P => ({
+    titreX: "Fréquence (Hz)",
+    axeX: [[50, "50"], [200, "200"], [1000, "1k"], [5000, "5k"], [20000, "20k"]]
+      .map(([f, t]) => [Math.log2(f / FMIN) / octaves, t]),
+    points: L => Array.from({ length: L }, (_, i) => {
+      const x = FMIN * 2 ** (octaves * i / (L - 1)), v = niveau(P, r.n, x, 1 / 12);
+      return { x, bas: v, haut: v };
+    }),
+    lire: p => `${nombre(p.haut, 1)} dB à ${nombre(p.x, 0)} Hz`
+  });
+  const T0 = -0.05, T1 = Math.min(1.5, r.n / FS + T0);
+  const temps = [0, 0.25, 0.5, 0.75, 1, 1.25, 1.5].filter(t => t <= T1);
+  redessiner = [
+    graphique($("#gY"), spectre(r.PY)),
+    graphique($("#gH"), spectre(r.PH)),
+    graphique($("#gh"), {
+      enveloppe: true, titreX: "Temps (s)",
+      axeX: temps.map(t => [(t - T0) / (T1 - T0), nombre(t, 2)]),
+      points: L => Array.from({ length: L }, (_, i) => {
+        const a = Math.floor((T0 + (T1 - T0) * i / L) * FS), b = Math.floor((T0 + (T1 - T0) * (i + 1) / L) * FS);
+        let bas = Infinity, haut = -Infinity;
+        for (let k = a; k < Math.max(b, a + 1); k++) {
+          const v = r.h[(((r.pic + k) % r.n) + r.n) % r.n];
+          bas = Math.min(bas, v); haut = Math.max(haut, v);
+        }
+        return { x: a / FS, bas, haut };
+      }),
+      lire: p => `${nombre(p.bas, 4)} à ${nombre(p.haut, 4)}, t = ${nombre(p.x, 3)} s`
+    })
+  ];
+  $("#valeurs").replaceChildren(...[31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000].map(f => {
+    const tr = document.createElement("tr");
+    for (const t of [nombre(f, 1), nombre(niveau(r.PY, r.n, f, 1), 1), nombre(niveau(r.PH, r.n, f, 1), 1)])
+      tr.insertCell().textContent = t;
+    return tr;
+  }));
+}
+
+new ResizeObserver(() => redessiner.forEach(d => d())).observe($("main"));
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => redessiner.forEach(d => d()));
+
+/* ---------- Fichiers ---------- */
+
+const donnees = { ref: null, son: null };
+
+function dire(texte, erreur = false) {
+  $("#message").textContent = texte;
+  $("#message").className = erreur ? "erreur" : "";
+}
+
+async function charger(id, fichier) {
+  let audio;
+  try {
+    // Le navigateur décode (WAV, MP3, FLAC...) et convertit à FS
+    audio = await new OfflineAudioContext(1, 1, FS).decodeAudioData(await fichier.arrayBuffer());
+  } catch { throw new Error(`${fichier.name} : format audio non reconnu`); }
+  const x = audio.getChannelData(0); // un seul canal
+  if (!x.some(v => v !== 0)) throw new Error(`${fichier.name} : fichier silencieux`);
+  donnees[id] = x;
+  const zone = document.getElementById(id);
+  zone.classList.add("rempli");
+  zone.querySelector(".etat").textContent = `${fichier.name} (${nombre(audio.duration, 2)} s)`;
+}
+
+let file = Promise.resolve(); // les dépôts sont traités l'un après l'autre
+function recevoir(id, fichiers) {
+  fichiers = [...fichiers];
+  if (fichiers.length) file = file.then(() => traiter(id, fichiers));
+}
+
+// Un fichier va dans la zone visée ; un deuxième va dans l'autre zone
+async function traiter(id, fichiers) {
+  dire("Analyse en cours...");
+  try {
+    await charger(id, fichiers[0]);
+    if (fichiers[1]) await charger(id === "ref" ? "son" : "ref", fichiers[1]);
+    if (!donnees.ref || !donnees.son) return dire("Il manque encore un fichier.");
+    await new Promise(ok => setTimeout(ok, 30)); // laisse le message s'afficher
+    const r = analyser(donnees.ref, donnees.son);
+    tracer(r);
+    if (r.qualite < SEUIL_PIC)
+      dire("⚠ Attention : pas de pic net dans h(t). L'enregistrement ne correspond probablement pas à cette référence, H n'est pas fiable.", true);
+    else dire("Analyse terminée.");
+  } catch (e) { dire(`⚠ Erreur : ${e.message}`, true); }
+}
+
+for (const id of ["ref", "son"]) {
+  const zone = document.getElementById(id), champ = zone.querySelector("input");
+  champ.addEventListener("change", () => { recevoir(id, champ.files); champ.value = ""; });
+  zone.addEventListener("dragover", () => zone.classList.add("survol"));
+  zone.addEventListener("dragleave", () => zone.classList.remove("survol"));
+  zone.addEventListener("drop", e => { zone.classList.remove("survol"); recevoir(id, e.dataTransfer.files); });
+}
+// Un fichier lâché à côté d'une zone ne doit pas remplacer la page
+for (const ev of ["dragover", "drop"]) addEventListener(ev, e => e.preventDefault());
+</script>
+</body>
+</html>
